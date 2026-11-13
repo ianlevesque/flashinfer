@@ -521,7 +521,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
             if (
                 caps.decode_config.w4a16_route_mode != "packed"
                 and tokens <= 8
-                and core.activation in {"silu", "relu2"}
+                and core.activation in {"silu", "relu2", "situ"}
                 and not caps.deterministic_output
                 and not caps.collect_activation_amax
                 and not caps.apply_router_weight_on_input

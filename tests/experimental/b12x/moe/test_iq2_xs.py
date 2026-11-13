@@ -247,7 +247,7 @@ def weight_plan(
     )
 
 
-@pytest.mark.parametrize("activation", ["silu", "relu2"])
+@pytest.mark.parametrize("activation", ["silu", "relu2", "situ"])
 @pytest.mark.parametrize("i", [256, 512])
 @pytest.mark.parametrize("codec", ["iq2_xs", "iq2_xxs"])
 def test_public_weight_plan(activation, i, codec):
@@ -314,6 +314,10 @@ def test_invalid_payload_rejected(source):
         ({"deterministic_output": True}, False),
         ({"collect_activation_amax": True}, False),
         ({"apply_router_weight_on_input": True}, False),
+        ({"activation": "situ"}, True),
+        ({"activation": "situ", "num_tokens": 1}, True),
+        ({"activation": "situ", "num_tokens": 9}, False),
+        ({"activation": "situ", "deterministic_output": True}, False),
     ],
 )
 def test_direct_route_eligibility(overrides, expected):

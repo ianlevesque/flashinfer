@@ -975,9 +975,12 @@ def plan_moe_weight_preparation(
             if source_format in BLOCK_CODECS:
                 if spec.io_dtype != "bfloat16" or spec.activation not in {
                     "silu",
+                    "situ",
                     "relu2",
                 }:
-                    raise ValueError("IQ2_XS requires BF16 A16 with SiLU or ReLU²")
+                    raise ValueError(
+                        "IQ2_XS requires BF16 A16 with SiLU, SiTU or ReLU²"
+                    )
                 if hidden_size % max(
                     128, block_codec(source_format).block_weights
                 ) or intermediate_size % max(
