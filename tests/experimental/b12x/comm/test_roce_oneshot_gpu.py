@@ -790,3 +790,333 @@ def test_all_gather_graph_replay_mixed_with_all_reduce(runtime):
         torch.testing.assert_close(
             reduced, expected_reduce, rtol=2e-2, atol=2e-2 * world
         )
+
+
+# ---- integrator hooks: windowed ops on the live transport ----------------------------
+#
+# An integrator's collective kernel moves bytes in the pinned region and advances one
+# device word (the epoch), so the host can stand in for it: these cases stage, ring and
+# wait from Python through ``fused_handles()`` inside ``fused_launch()``.  They exercise
+# what a GPU-less run cannot: the proxy's windowed posts on real queue pairs, and the
+# runtime's own kernels continuing on the same epoch afterwards.
+
+
+def _host_bytes(runtime, address: int, length: int) -> torch.Tensor:
+    """The pinned region at an absolute address handed out by ``fused_handles()``."""
+    offset = address - runtime._region.data_ptr()
+    assert 0 <= offset and offset + length <= runtime._region.numel()
+    return runtime._region[offset : offset + length]
+
+
+def _windowed_word(common_packs: int, window_packs: int, single_rail: bool) -> int:
+    from b12x.comm.roce import _proxy
+
+    word = _proxy.WINDOWED_FLAG | window_packs << 16 | common_packs
+    return word | _proxy.SINGLE_RAIL_FLAG if single_rail else word
+
+
+class _HostKernel:
+    """One integrator launch played from the host; construct it inside ``fused_launch()``."""
+
+    def __init__(self, runtime) -> None:
+        self.runtime = runtime
+        self.h = runtime.fused_handles()
+        self.world = self.h["world_size"]
+        self.rank = self.h["rank"]
+        self.seq = runtime.stats()["epoch"]
+
+    def recv(self, src: int, seq: int, length: int) -> torch.Tensor:
+        h = self.h
+        address = h["recv_base"] + (src * h["slots"] + (seq & 1)) * h["slot_bytes"]
+        return _host_bytes(self.runtime, address, length)
+
+    def flag(self, peer: int, seq: int, rail: int) -> int:
+        h = self.h
+        index = (peer * h["slots"] + (seq & 1)) * h["hca_count"] + rail
+        word = _host_bytes(
+            self.runtime, h["flag_base"] + index * h["flag_stride"], 4
+        ).view(torch.int32)
+        return int(word[0].item()) & 0xFFFFFFFF
+
+    def round(self, word: int, payload: torch.Tensor, rails: int) -> int:
+        """Stage ``payload``, ring the next sequence, and wait for every peer's flags."""
+        h = self.h
+        self.seq += 1
+        seq, slot = self.seq, self.seq & 1
+        _host_bytes(
+            self.runtime, h["send_base"] + slot * h["slot_bytes"], payload.numel()
+        ).copy_(payload)
+        ctrl = _host_bytes(self.runtime, h["ctrl_base"], 28).view(torch.int32)
+        signed = word - (1 << 32) if word >= 1 << 31 else word
+        ctrl[1] = signed
+        ctrl[4 + slot] = signed
+        ctrl[0] = seq
+        pending = {
+            (peer, rail)
+            for peer in range(self.world)
+            if peer != self.rank
+            for rail in range(rails)
+        }
+        deadline = time.monotonic() + 60
+        while pending:
+            pending = {
+                (peer, rail)
+                for peer, rail in pending
+                if self.flag(peer, seq, rail) != seq
+            }
+            assert not self.runtime._proxy.failed(), self.runtime._proxy.error()
+            assert time.monotonic() < deadline, (
+                f"rank {self.rank} sequence {seq}: no flag from (peer, rail) {sorted(pending)}"
+            )
+        return seq
+
+    def finish(self) -> None:
+        """Advance the device epoch, the last thing an integrator kernel does."""
+        self.runtime._counters[0] = self.seq
+
+
+def _rank_bytes(case: int, rank: int, nbytes: int) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(100_003 * case + rank)
+    return torch.randint(0, 256, (nbytes,), dtype=torch.uint8, generator=generator)
+
+
+def test_fused_handles_describe_the_live_runtime(runtime):
+    """Geometry and addresses an integrator kernel is given, against the runtime's own."""
+    from b12x.comm.roce import _proxy
+
+    world = dist.get_world_size()
+    h = runtime.fused_handles()
+    stats = runtime.stats()
+    assert runtime.supports_windows and h["features"] & _proxy.FEATURE_WINDOWS
+    assert h["world_size"] == world and h["rank"] == dist.get_rank()
+    # One stripe flag per rail: the value this package's own launchers are built with.
+    assert h["hca_count"] == runtime.rail_count == stats["rails"]
+    assert h["hca_count"] <= len(runtime.hca_names)
+    assert (
+        h["slot_bytes"] == stats["slot_bytes"]
+        and h["spin_limit"] == stats["spin_limit"]
+    )
+    region = runtime._region.data_ptr()
+    spans = {
+        "recv_base": world * h["slots"] * h["slot_bytes"],
+        "flag_base": world * h["slots"] * h["hca_count"] * h["flag_stride"],
+        "send_base": h["slots"] * h["slot_bytes"],
+        "ctrl_base": 28,
+    }
+    for name, span in spans.items():
+        assert region <= h[name] and h[name] + span <= region + runtime._region.numel()
+    assert h["recv_base"] < h["flag_base"] < h["send_base"] < h["ctrl_base"]
+    assert h["poison_address"] > h["epoch_address"] == runtime._counters.data_ptr()
+
+    pack = 16
+    most_common = min(_proxy.MAX_WINDOWED_COMMON_PACKS * pack, h["slot_bytes"])
+    most_window = min(
+        _proxy.MAX_WINDOW_PACKS * pack, h["slot_bytes"] // world // pack * pack
+    )
+    assert not runtime.windowed_capacity(0, 0)
+    assert runtime.windowed_capacity(most_common, 0)
+    assert not runtime.windowed_capacity(most_common + pack, 0)
+    assert runtime.windowed_capacity(0, most_window)
+    assert not runtime.windowed_capacity(0, most_window + pack)
+    assert not runtime.windowed_capacity(pack, 24)
+    dist.barrier()
+
+
+@pytest.mark.parametrize("single_rail", [False, True], ids=["all-rails", "single-rail"])
+@pytest.mark.parametrize(
+    "common_packs,window_packs",
+    [(0, 3), (5, 0), (5, 3), (448, 448)],
+    ids=["window-only", "common-only", "common-and-window", "7168B-each"],
+)
+def test_windowed_op_on_the_live_transport(
+    runtime, common_packs, window_packs, single_rail
+):
+    """Every peer receives the common part followed by the window it owns, and nothing else.
+
+    Each rank regenerates every rank's payload from a seed, so the expected bytes need no
+    oracle collective.  The op is followed by an ordinary all-reduce on the next sequence.
+    """
+    world = dist.get_world_size()
+    rank = dist.get_rank()
+    rails = runtime.rail_count
+    used_rails = 1 if single_rail else rails
+    common, window = 16 * common_packs, 16 * window_packs
+    assert runtime.windowed_capacity(common, window)
+    case = 4 * common_packs + 2 * window_packs + int(single_rail)
+    payloads = [_rank_bytes(case, r, common + world * window) for r in range(world)]
+    guard = 64
+
+    torch.cuda.synchronize()
+    dist.barrier()
+    probe = _HostKernel(runtime)
+    seq = probe.seq + 1
+    flags_before = {
+        (peer, rail): probe.flag(peer, seq, rail)
+        for peer in range(world)
+        for rail in range(rails)
+    }
+    for src in range(world):
+        probe.recv(src, seq, common + window + guard).fill_(0xA5)
+    before = runtime.stats()
+    # Every rank has cleared its receive slots before any rank rings.
+    dist.barrier()
+
+    with runtime.fused_launch() as capturing:
+        assert not capturing
+        kernel = _HostKernel(runtime)
+        word = _windowed_word(common_packs, window_packs, single_rail)
+        assert kernel.round(word, payloads[rank], used_rails) == seq
+        received = [
+            kernel.recv(src, seq, common + window + guard).clone()
+            for src in range(world)
+        ]
+        flags_after = {
+            (peer, rail): kernel.flag(peer, seq, rail)
+            for peer in range(world)
+            for rail in range(rails)
+        }
+        kernel.finish()
+    torch.cuda.synchronize()
+    runtime.check_health()
+
+    for src in range(world):
+        got = received[src]
+        if src == rank:
+            assert bool((got == 0xA5).all())
+            continue
+        sent = payloads[src]
+        assert torch.equal(got[:common], sent[:common])
+        mine = sent[common + rank * window : common + (rank + 1) * window]
+        assert torch.equal(got[common : common + window], mine)
+        assert bool((got[common + window :] == 0xA5).all())
+        for rail in range(rails):
+            expected = seq if rail < used_rails else flags_before[(src, rail)]
+            assert flags_after[(src, rail)] == expected
+
+    # This rank's own posts: the common part striped over the rails in use, the window
+    # on the first rail of each peer.
+    routes = before["routes"]
+    expected_bytes = [0] * len(runtime.hca_names)
+    for peer, links in enumerate(routes):
+        if peer == rank:
+            continue
+        for rail in range(used_rails):
+            stripe = common_packs // used_rails + (
+                1 if rail < common_packs % used_rails else 0
+            )
+            expected_bytes[links[rail][0]] += 16 * stripe + (window if rail == 0 else 0)
+    deadline = time.monotonic() + 10
+    while True:
+        after = runtime.stats()
+        if after["ops_posted"] > before["ops_posted"]:
+            break
+        assert time.monotonic() < deadline, after
+        time.sleep(0.001)
+    assert after["ops_posted"] == before["ops_posted"] + 1
+    assert after["epoch"] == seq and after["ctrl_seq"] == seq
+    assert [
+        now - then
+        for now, then in zip(
+            after["bytes_posted_per_hca"], before["bytes_posted_per_hca"], strict=True
+        )
+    ] == expected_bytes
+
+    dist.barrier()
+    inp = torch.full((4096,), rank + 1, dtype=torch.bfloat16, device=runtime.device)
+    out = runtime.all_reduce(inp)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, torch.full_like(out, world * (world + 1) // 2))
+    assert runtime.stats()["epoch"] == seq + 1
+    dist.barrier()
+
+
+@pytest.mark.parametrize("single_rail", [True, False], ids=["single-rail", "all-rails"])
+@pytest.mark.parametrize("rows,owner_packs", [(1, 1), (6, 56), (9, 28)])
+def test_two_round_reduction_on_windowed_ops(runtime, rows, owner_packs, single_rail):
+    """Reduce-scatter then all-gather of ``[rows, N]`` in one launch of two sequences.
+
+    The loops are those of an integrator's two-shot all-reduce kernel (vLLM's
+    ``roce_two_shot_all_reduce_kernel`` for Kimi-K3 on SM12x): round 1 sends peer ``p`` only
+    the columns ``p`` owns, as window ``p``; the owner sums them over the ranks; round 2
+    gathers the reduced shards as the common part.  16-bit integer payloads make the sum
+    exact, and every rank regenerates every rank's input, so all ranks check the full result.
+    """
+    world = dist.get_world_size()
+    rank = dist.get_rank()
+    used_rails = 1 if single_rail else runtime.rail_count
+    row_packs = world * owner_packs
+    window_packs = rows * owner_packs
+    window = 16 * window_packs
+    assert runtime.windowed_capacity(0, window) and runtime.windowed_capacity(window, 0)
+    case = 1000 + 10 * rows + owner_packs + int(single_rail)
+    inputs = [
+        torch.randint(
+            -1000,
+            1000,
+            (rows * row_packs, 8),
+            dtype=torch.int16,
+            generator=torch.Generator().manual_seed(100_003 * case + r),
+        )
+        for r in range(world)
+    ]
+    expected = torch.stack(inputs).to(torch.int32).sum(dim=0).to(torch.int16)
+    packs = torch.arange(rows * row_packs)
+    row, column = packs // row_packs, packs % row_packs
+    owner, within = column // owner_packs, column % owner_packs
+    shard_pack = row * owner_packs + within  # position inside the owner's window
+
+    torch.cuda.synchronize()
+    dist.barrier()
+    first_seq = runtime.stats()["epoch"] + 1
+    with runtime.fused_launch() as capturing:
+        assert not capturing
+        kernel = _HostKernel(runtime)
+        # Round 1: window p holds this rank's partial of the columns rank p owns.
+        staged = torch.zeros((world, window_packs, 8), dtype=torch.int16)
+        staged[owner, shard_pack] = inputs[rank]
+        seq1 = kernel.round(
+            _windowed_word(0, window_packs, single_rail),
+            staged.reshape(-1).view(torch.uint8),
+            used_rails,
+        )
+        assert seq1 == first_seq
+        # The owner reduces its columns in rank order.
+        own = owner == rank
+        reduced = torch.zeros((window_packs, 8), dtype=torch.int32)
+        for src in range(world):
+            if src == rank:
+                part = torch.zeros((window_packs, 8), dtype=torch.int16)
+                part[shard_pack[own]] = inputs[rank][own]
+            else:
+                part = (
+                    kernel.recv(src, seq1, window).clone().view(torch.int16).view(-1, 8)
+                )
+            reduced += part
+        reduced = reduced.to(torch.int16)
+        # Round 2: all-gather of the reduced shards.
+        seq2 = kernel.round(
+            _windowed_word(window_packs, 0, single_rail),
+            reduced.reshape(-1).view(torch.uint8),
+            used_rails,
+        )
+        assert seq2 == seq1 + 1
+        shards = [
+            reduced
+            if src == rank
+            else kernel.recv(src, seq2, window).clone().view(torch.int16).view(-1, 8)
+            for src in range(world)
+        ]
+        kernel.finish()
+    torch.cuda.synchronize()
+    runtime.check_health()
+    out = torch.stack(shards)[owner, shard_pack]
+    assert torch.equal(out, expected)
+    assert runtime.stats()["epoch"] == seq2
+
+    dist.barrier()
+    inp = torch.full((4096,), rank + 1, dtype=torch.bfloat16, device=runtime.device)
+    out = runtime.all_reduce(inp)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, torch.full_like(out, world * (world + 1) // 2))
+    assert runtime.stats()["epoch"] == seq2 + 1
+    dist.barrier()
