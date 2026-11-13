@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import math
+from types import MappingProxyType
 
 import pytest
 import torch
@@ -435,6 +437,387 @@ def test_pack_topk_routes_by_expert_handles_large_prefill_plan_shape() -> None:
         )
         expected = expected.flatten().sort().values
         assert torch.equal(actual, expected), expert
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("use_expert_map", [False, True])
+def test_large_prefill_stable_route_pack_is_repeatable(
+    monkeypatch,
+    use_expert_map: bool,
+) -> None:
+    monkeypatch.setenv("B12X_W4A16_STABLE_ROUTE_PACK", "1")
+    tokens = 4096
+    topk = 16
+    num_experts = 896
+    block_size = 16
+    generator = torch.Generator(device="cuda").manual_seed(20260822)
+    topk_ids = torch.randint(
+        0,
+        num_experts,
+        (tokens, topk),
+        dtype=torch.int32,
+        device="cuda",
+        generator=generator,
+    )
+    topk_ids[0, 0] = -1
+    topk_ids[-1, -1] = num_experts
+    expert_map = None
+    if use_expert_map:
+        expert_map = torch.arange(num_experts, dtype=torch.int32, device="cuda")
+        expert_map[1::2] = -1
+
+    _, capacity_routes, capacity_blocks = route_pack_capacity(
+        topk_ids.numel(),
+        block_size,
+        num_experts,
+        topk=topk,
+    )
+    workspaces = {
+        "packed_route_indices": torch.empty(
+            capacity_routes, dtype=torch.int32, device="cuda"
+        ),
+        "block_expert_ids": torch.empty(
+            capacity_blocks, dtype=torch.int32, device="cuda"
+        ),
+        "packed_route_count": torch.empty(1, dtype=torch.int32, device="cuda"),
+        "expert_offsets": torch.empty(
+            num_experts + 1, dtype=torch.int32, device="cuda"
+        ),
+        "expert_counts": torch.empty(num_experts, dtype=torch.int32, device="cuda"),
+    }
+
+    def run() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return pack_topk_routes_by_expert(
+            topk_ids,
+            block_size,
+            num_experts,
+            expert_map=expert_map,
+            **workspaces,
+        )
+
+    first_routes, first_blocks, first_count = run()
+    first_routes = first_routes.clone()
+    first_blocks = first_blocks.clone()
+    first_count = first_count.clone()
+
+    for _ in range(3):
+        routes, blocks, count = run()
+        assert torch.equal(routes, first_routes)
+        assert torch.equal(blocks, first_blocks)
+        assert torch.equal(count, first_count)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_routes, graph_blocks, graph_count = run()
+    for _ in range(3):
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(graph_routes, first_routes)
+        assert torch.equal(graph_blocks, first_blocks)
+        assert torch.equal(graph_count, first_count)
+
+    raw_ids = topk_ids.cpu().reshape(-1).to(torch.int64)
+    mapped_ids = raw_ids
+    valid = (raw_ids >= 0) & (raw_ids < num_experts)
+    if expert_map is not None:
+        host_map = expert_map.cpu().to(torch.int64)
+        mapped_ids = host_map[raw_ids.clamp(0, num_experts - 1)]
+        valid &= (mapped_ids >= 0) & (mapped_ids < num_experts)
+
+    sentinel = int(topk_ids.numel())
+    packed_routes = first_routes[first_routes < sentinel].cpu().to(torch.int64)
+    assert torch.equal(
+        packed_routes.sort().values,
+        torch.nonzero(valid, as_tuple=False).flatten(),
+    )
+    for expert in range(num_experts):
+        expert_routes = packed_routes[mapped_ids[packed_routes] == expert]
+        assert torch.equal(expert_routes, expert_routes.sort().values)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("ids_dtype", (torch.int32, torch.int64))
+@pytest.mark.parametrize("mapped", (False, True))
+def test_prepared_stable_route_pack_orders_routes_without_compiling(
+    monkeypatch, ids_dtype, mapped
+) -> None:
+    """Prepared launches carry the stable writer and keep the sort below 4096."""
+    monkeypatch.setenv("B12X_W4A16_STABLE_ROUTE_PACK", "1")
+    capacity, topk, block_size, num_experts = 4096, 2, 16, 96
+    launches = route_pack_module.compile_w4a16_route_pack_launches(
+        tokens=capacity,
+        topk=topk,
+        block_size=block_size,
+        num_experts=num_experts,
+        ordinal=torch.cuda.current_device(),
+    )
+    assert ("stable", ids_dtype, mapped) in launches.programs
+    buffers = dict(
+        packed_route_indices=torch.empty(
+            launches.max_packed_routes, dtype=torch.int32, device="cuda"
+        ),
+        block_expert_ids=torch.empty(
+            launches.max_route_blocks, dtype=torch.int32, device="cuda"
+        ),
+        packed_route_count=torch.empty(1, dtype=torch.int32, device="cuda"),
+        expert_offsets=torch.empty(num_experts + 1, dtype=torch.int32, device="cuda"),
+        expert_counts=torch.empty(num_experts, dtype=torch.int32, device="cuda"),
+    )
+    generator = torch.Generator(device="cuda").manual_seed(20261113)
+    ids = torch.randint(
+        0,
+        num_experts,
+        (capacity, topk),
+        dtype=ids_dtype,
+        device="cuda",
+        generator=generator,
+    )
+    ids[0, 0] = -1
+    expert_map = None
+    if mapped:
+        expert_map = torch.arange(
+            num_experts - 1, -1, -1, dtype=torch.int32, device="cuda"
+        )
+        expert_map[::3] = -1
+    load_programs(launches.carriers())
+
+    def run(rows):
+        return route_pack_module.pack_topk_routes_by_expert(
+            ids[:rows],
+            block_size,
+            num_experts,
+            expert_map=expert_map,
+            launches=launches,
+            **buffers,
+        )
+
+    run(capacity)
+    torch.cuda.synchronize()
+    with kernel_resolution_guard("prepared stable route packing"):
+        # 2047 rows stay on the atomic sort; 2048 and above take the stable writer.
+        for rows in (2047, 2048, 3001, capacity):
+            routes, blocks, count = run(rows)
+            expected_ids, valid, expected_count, expected_blocks = _expected_route_pack(
+                ids[:rows], block_size, num_experts, expert_map
+            )
+            assert torch.equal(count.cpu(), expected_count)
+            assert torch.equal(blocks[: len(expected_blocks)].cpu(), expected_blocks)
+            host_routes = routes.cpu().to(torch.int64)
+            for block, expert in enumerate(expected_blocks.tolist()):
+                block_routes = host_routes[
+                    block * block_size : (block + 1) * block_size
+                ]
+                payload = block_routes[block_routes < rows * topk]
+                assert (expected_ids[payload] == expert).all()
+            payload = host_routes[host_routes < rows * topk]
+            assert torch.equal(payload.sort().values, torch.nonzero(valid).flatten())
+            if rows * topk >= route_pack_module._STABLE_SORT_MIN_ROUTES:
+                # Token-major within each expert, hence one canonical packing.
+                expected_routes = torch.full_like(host_routes, rows * topk)
+                starts = torch.zeros(num_experts + 1, dtype=torch.int64)
+                counts = torch.bincount(expected_ids[valid], minlength=num_experts)
+                padded = (counts + block_size - 1) // block_size * block_size
+                starts[1:] = padded.cumsum(0)
+                for expert in range(num_experts):
+                    members = torch.nonzero(valid & (expected_ids == expert)).flatten()
+                    begin = int(starts[expert])
+                    expected_routes[begin : begin + members.numel()] = members
+                assert torch.equal(host_routes, expected_routes)
+
+
+class _RouteLaunchRecorder:
+    def __init__(self) -> None:
+        self.calls: list[tuple[tuple[int, ...], tuple, dict[str, object]]] = []
+
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs) -> None:
+            self.calls.append((tuple(grid), args, kwargs))
+
+        return launch
+
+
+def _cpu_route_buffers(num_experts: int, routes: int, blocks: int) -> dict:
+    return dict(
+        packed_route_indices=torch.empty(routes, dtype=torch.int32),
+        block_expert_ids=torch.empty(blocks, dtype=torch.int32),
+        packed_route_count=torch.empty(1, dtype=torch.int32),
+        expert_offsets=torch.empty(num_experts + 1, dtype=torch.int32),
+        expert_counts=torch.empty(num_experts, dtype=torch.int32),
+    )
+
+
+@pytest.mark.parametrize(
+    ("flag", "tokens", "expect_stable"),
+    [
+        (None, 4096, False),
+        ("0", 4096, False),
+        ("1", 4095, False),
+        ("1", 4096, True),
+        ("1", 5000, True),
+    ],
+)
+def test_stable_route_pack_selection_follows_flag_and_live_routes(
+    monkeypatch, flag, tokens, expect_stable
+) -> None:
+    """The stable writer replaces the atomic sort only when opted in at >= 4096."""
+    recorders = {
+        name: _RouteLaunchRecorder()
+        for name in (
+            "_w4a16_route_count_kernel",
+            "_w4a16_route_prefix_from_counts_kernel",
+            "_pack_topk_routes_post_prefix_kernel",
+            "_pack_topk_routes_sort_kernel",
+            "_pack_topk_routes_stable_kernel",
+        )
+    }
+    for name, recorder in recorders.items():
+        monkeypatch.setattr(route_pack_module, name, recorder)
+    if flag is None:
+        monkeypatch.delenv("B12X_W4A16_STABLE_ROUTE_PACK", raising=False)
+    else:
+        monkeypatch.setenv("B12X_W4A16_STABLE_ROUTE_PACK", flag)
+
+    topk, block_size, num_experts = 1, 16, 48
+    planned_numel, max_routes, max_blocks = route_pack_capacity(
+        tokens * topk, block_size, num_experts, topk=topk
+    )
+    topk_ids = (
+        torch.arange(tokens * topk, dtype=torch.int32).reshape(tokens, topk)
+        % num_experts
+    )
+    route_pack_module.pack_topk_routes_by_expert(
+        topk_ids,
+        block_size,
+        num_experts,
+        **_cpu_route_buffers(num_experts, max_routes, max_blocks),
+    )
+
+    stable = recorders["_pack_topk_routes_stable_kernel"].calls
+    sort = recorders["_pack_topk_routes_sort_kernel"].calls
+    assert (len(stable), len(sort)) == ((1, 0) if expect_stable else (0, 1))
+    if expect_stable:
+        grid, args, kwargs = stable[0]
+        assert grid == (num_experts,)
+        assert args[4] == tokens * topk
+        assert kwargs["NUMEL_CAPACITY"] == planned_numel >= tokens * topk
+        assert kwargs["NUM_EXPERTS"] == num_experts
+        assert kwargs["HAS_EXPERT_MAP"] is False
+        assert kwargs["BLOCK_T"] == route_pack_module._STABLE_SORT_BLOCK_T
+        assert kwargs["EXPERTS_PER_PROGRAM"] == 1
+
+
+def test_prepared_stable_route_pack_requires_its_prepared_program(monkeypatch) -> None:
+    """Prepared execution launches the stable program or fails; it never falls back."""
+    monkeypatch.setenv("B12X_W4A16_STABLE_ROUTE_PACK", "1")
+    tokens, topk, block_size, num_experts = 4096, 1, 16, 48
+    numel_capacity, max_routes, max_blocks = route_pack_capacity(
+        tokens * topk, block_size, num_experts, topk=topk
+    )
+    programs = {
+        ("count", torch.int32, False): _RouteLaunchRecorder(),
+        ("prefix", torch.int32, False): _RouteLaunchRecorder(),
+        ("post_prefix", torch.int32, False): _RouteLaunchRecorder(),
+        ("sort", torch.int32, False): _RouteLaunchRecorder(),
+    }
+
+    def launches_for(table):
+        return route_pack_module.W4A16RoutePackLaunches(
+            numel_capacity=numel_capacity,
+            block_size=block_size,
+            num_experts=num_experts,
+            max_packed_routes=max_routes,
+            max_route_blocks=max_blocks,
+            use_small_prefix=False,
+            programs=MappingProxyType(dict(table)),
+        )
+
+    topk_ids = (
+        torch.arange(tokens * topk, dtype=torch.int32).reshape(tokens, topk)
+        % num_experts
+    )
+
+    def run(table, rows):
+        route_pack_module.pack_topk_routes_by_expert(
+            topk_ids[:rows],
+            block_size,
+            num_experts,
+            launches=launches_for(table),
+            **_cpu_route_buffers(num_experts, max_routes, max_blocks),
+        )
+
+    with pytest.raises(RuntimeError, match="missing the runtime stable/"):
+        run(programs, tokens)
+    assert programs[("sort", torch.int32, False)].calls == []
+
+    stable = _RouteLaunchRecorder()
+    programs[("stable", torch.int32, False)] = stable
+    run(programs, tokens)
+    assert programs[("sort", torch.int32, False)].calls == []
+    ((grid, args, kwargs),) = stable.calls
+    assert grid == (num_experts, 1, 1) and kwargs == {}
+    assert args[4:] == (tokens * topk, numel_capacity, num_experts, False, 4096, 1)
+
+    run(programs, tokens - 1)
+    assert len(stable.calls) == 1
+    assert len(programs[("sort", torch.int32, False)].calls) == 1
+
+
+def test_stable_route_pack_programs_follow_flag_and_capacity(monkeypatch) -> None:
+    """Preparation compiles the stable writer only for an opted-in >= 4096 capacity."""
+
+    class WarmupRecorder:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def warmup(self, *_args, **kwargs):
+            return (self.name, kwargs)
+
+    for name in (
+        "_w4a16_route_count_kernel",
+        "_w4a16_route_prefix_from_counts_kernel",
+        "_pack_topk_routes_post_prefix_kernel",
+        "_pack_topk_routes_small_prefix_kernel",
+        "_pack_topk_routes_sort_kernel",
+        "_pack_topk_routes_stable_kernel",
+    ):
+        monkeypatch.setattr(route_pack_module, name, WarmupRecorder(name))
+    monkeypatch.setattr(
+        route_pack_module.torch.cuda,
+        "device",
+        lambda _ordinal: contextlib.nullcontext(),
+    )
+
+    def stable_programs(tokens):
+        launches = route_pack_module.compile_w4a16_route_pack_launches(
+            tokens=tokens,
+            topk=1,
+            block_size=16,
+            num_experts=48,
+            ordinal=0,
+            bucket_tokens=False,
+        )
+        assert all(
+            ("sort", dtype, mapped) in launches.programs for dtype, mapped in keys
+        )
+        return launches, {
+            key: value for key, value in launches.programs.items() if key[0] == "stable"
+        }
+
+    keys = [(d, m) for d in (torch.int32, torch.int64) for m in (False, True)]
+    monkeypatch.delenv("B12X_W4A16_STABLE_ROUTE_PACK", raising=False)
+    assert stable_programs(4096)[1] == {}
+    monkeypatch.setenv("B12X_W4A16_STABLE_ROUTE_PACK", "1")
+    assert stable_programs(4095)[1] == {}
+    launches, stable = stable_programs(4096)
+    assert sorted(stable, key=str) == sorted(
+        (("stable", *key) for key in keys), key=str
+    )
+    for (_, _, mapped), (name, kwargs) in stable.items():
+        assert name == "_pack_topk_routes_stable_kernel"
+        assert kwargs["NUMEL_CAPACITY"] == launches.numel_capacity == 4096
+        assert kwargs["HAS_EXPERT_MAP"] is mapped
+        assert kwargs["grid"] == (48, 1, 1)
+        assert kwargs["num_warps"] == 8
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
