@@ -365,8 +365,7 @@ def validate_moe_decode_config(
             query.activation not in {"silu", "situ", "relu2"}
             or query.hidden_size
             % max(128, block_codec(query.source_format).block_weights)
-            or query.intermediate_size
-            % max(128, block_codec(query.source_format).block_weights)
+            or query.intermediate_size % 128
         ):
             raise ValueError("IQ2_XS requires aligned SiLU, SiTU or ReLU² geometry")
         if config.w4a16_route_mode == "direct":
