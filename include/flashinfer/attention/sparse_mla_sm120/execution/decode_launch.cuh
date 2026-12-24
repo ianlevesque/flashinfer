@@ -52,10 +52,11 @@ cudaError_t launch_decode(const AttentionParams& p, const ExecutionPlan& plan,
     else
       return p.page_size;
   }();
-  kernel<<<dim3(p.num_tokens, h_blocks, p.allocated_splits), dim3(block_threads), smem_bytes,
+  const int active_splits = plan.active_splits;
+  kernel<<<dim3(p.num_tokens, h_blocks, active_splits), dim3(block_threads), smem_bytes,
            stream>>>(p.q, p.kv, p.indices, p.mid_out, p.mid_lse, p.topk_length, p.extra_kv,
                      p.extra_indices, p.extra_topk_length, p.extra_topk, p.extra_page_size,
-                     extra_stride, p.num_tokens, q_heads, p.topk, p.allocated_splits, cpb,
+                     extra_stride, p.num_tokens, q_heads, p.topk, active_splits, cpb,
                      p.sm_scale, main_stride, p.indices_stride_elems, p.extra_indices_stride_elems,
                      pages);
   result = cudaGetLastError();
@@ -64,8 +65,8 @@ cudaError_t launch_decode(const AttentionParams& p, const ExecutionPlan& plan,
   auto merge = sparse_mla_decode_dsv4_merge_kernel<NUM_HEADS, KV::D_V, MERGE_THREADS,
                                                    KV::D_V / MERGE_THREADS>;
   merge<<<dim3(p.num_tokens, q_heads), dim3(MERGE_THREADS),
-          size_t(p.allocated_splits) * sizeof(float), stream>>>(
-      p.mid_out, p.mid_lse, p.output, p.out_lse, p.attn_sink, p.num_tokens, p.allocated_splits,
+          size_t(active_splits) * sizeof(float), stream>>>(
+      p.mid_out, p.mid_lse, p.output, p.out_lse, p.attn_sink, p.num_tokens, active_splits,
       q_heads, h_blocks * HPB, p.out_lse_stride_elems, p.lse_scale);
   return cudaGetLastError();
 }

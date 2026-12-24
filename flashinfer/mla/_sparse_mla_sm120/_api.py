@@ -339,6 +339,7 @@ def supported_sparse_mla_sm120_configs(
         frozenset({_DECODE_DOTS3_SWA_TOPK}),
         frozenset({_DECODE_DSV4_1_TOPK}),
         frozenset({_DECODE_DSV4_1_TOPK}),
+        _DECODE_DSV3_2_TOPKS,
     )
     result = {}
     for model, family in _MODEL_TYPE_TO_FAMILY.items():

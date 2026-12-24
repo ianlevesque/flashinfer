@@ -107,6 +107,41 @@ struct KVCacheTraits<ModelType::GLM_NSA> : KVCacheTraits<ModelType::DSV3_2> {
 };
 
 template <>
+struct KVCacheTraits<ModelType::DSV3_2_NVFP4> {
+  // vLLM nvfp4_ds_mla 352B gmem row:
+  //   [0:256)   512 x E2M1 NoPE packed 2/byte
+  //   [256:320) 64 x E4M3 unscaled RoPE
+  //   [320:352) 32 x permuted E4M3 block-16 NoPE scales
+  // Expanded in-place in smem to 528B (512 E4M3 + 4 x pow2 FP32 scales) plus
+  // 128B BF16 RoPE in sm_kv_rope.
+  static constexpr int D_NOPE = 512;
+  static constexpr int D_ROPE = 64;
+  static constexpr int D_QK = D_NOPE + D_ROPE;  // 576
+  static constexpr int D_V = 512;
+
+  using Scales = ScaleSpec<ScaleFormat::POW2_FP32, 128, true>;
+  static constexpr int QUANT_TILE = Scales::GROUP;
+  static constexpr int NUM_SCALES = Scales::count(D_NOPE);  // 4
+  static constexpr ScaleFormat SCALE_FORMAT = Scales::FORMAT;
+
+  static constexpr bool SCALE_INLINE = Scales::INLINE;
+  static constexpr int SCALE_BYTES_PER_TOKEN = Scales::bytes_per_token(D_NOPE);  // 16
+  static constexpr int BYTES_PER_TOKEN = 352;
+  static constexpr int SCALE_DATA_PREFIX_BYTES = 256;
+  static constexpr int KV_ROPE_GMEM_OFFSET = 256;
+
+  static constexpr int KV_SMEM_STRIDE = D_NOPE + SCALE_BYTES_PER_TOKEN;  // 528
+  static constexpr int KV_SMEM_COPY_BYTES = BYTES_PER_TOKEN;             // single 352B bulk copy
+  static constexpr bool SCALE_IN_KV_SMEM = true;
+
+  static constexpr int Q_NOPE_STRIDE = D_NOPE + 16;      // 528
+  static constexpr int Q_NOPE_BF16_STRIDE = D_NOPE + 8;  // 520
+  static constexpr bool V_HAS_ROPE = false;
+
+  __device__ static __forceinline__ uint8_t scale_to_ue8m0(float scale);
+};
+
+template <>
 struct KVCacheTraits<ModelType::GLM53_NOPE> {
   // GLM-5.3-Flash is a native NoPE model. The absorbed query and latent KV
   // dimensions are both 512; no positional-key lane exists.
@@ -304,6 +339,7 @@ constexpr CacheFormatInfo cache_format_info(ModelType mt) {
     FORMAT(DOTS3_SWA);
     FORMAT(DSV4_1);
     FORMAT(DSV4_1_INLINE);
+    FORMAT(DSV3_2_NVFP4);
   }
 #undef FORMAT
   return {};
@@ -336,6 +372,11 @@ static_assert(KVCacheTraits<ModelType::DSV4_1>::D_ROPE == 0);
 static_assert(KVCacheTraits<ModelType::DSV4_1>::D_V == D_V);
 static_assert(KVCacheTraits<ModelType::DSV4_1_INLINE>::D_ROPE == 0);
 static_assert(KVCacheTraits<ModelType::DSV4_1_INLINE>::D_V == D_V);
+static_assert(KVCacheTraits<ModelType::DSV3_2_NVFP4>::D_ROPE == D_ROPE);
+static_assert(KVCacheTraits<ModelType::DSV3_2_NVFP4>::D_V == D_V);
+static_assert(KVCacheTraits<ModelType::DSV3_2_NVFP4>::BYTES_PER_TOKEN == 352);
+static_assert(KVCacheTraits<ModelType::DSV3_2_NVFP4>::KV_SMEM_STRIDE == 528);
+static_assert(KVCacheTraits<ModelType::DSV3_2_NVFP4>::KV_SMEM_COPY_BYTES == 352);
 static_assert(KVCacheTraits<ModelType::DOTS3_SWA>::D_ROPE == D_ROPE);
 static_assert(KVCacheTraits<ModelType::DOTS3_SWA>::D_V != D_V,
               "DOTS3_SWA is the D_V opt-out; if it ever equals 512, fold it back "

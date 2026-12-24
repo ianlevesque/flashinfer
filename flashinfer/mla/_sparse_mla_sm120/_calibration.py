@@ -124,6 +124,7 @@ def _model_type_for_family(family: str) -> int:
         _MODEL_TYPE_DSV4_1_INLINE,
         _MODEL_TYPE_DOTS3_SWA,
         _MODEL_TYPE_GLM53_NOPE,
+        _MODEL_TYPE_DSV3_2_NVFP4,
     )
 
     return {
@@ -132,6 +133,7 @@ def _model_type_for_family(family: str) -> int:
         "dsv4_1_inline": _MODEL_TYPE_DSV4_1_INLINE,
         "dots3_swa": _MODEL_TYPE_DOTS3_SWA,
         "glm53_nope": _MODEL_TYPE_GLM53_NOPE,
+        "dsv3_2_nvfp4": _MODEL_TYPE_DSV3_2_NVFP4,
         # dsv3_2 and glm_nsa share the dsv3_2-kernel call path, which re-maps
         # glm_nsa at the builder; calibrate() only ever passes dsv3_2 here.
     }.get(family, _MODEL_TYPE_DSV3_2)

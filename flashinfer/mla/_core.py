@@ -533,19 +533,26 @@ def _cake_sm120_functional_run(kv_cache_format: str) -> Callable[..., torch.Tens
 
 
 def _check_sm120_sparse_v32_kv_cache(
-    kv_cache: torch.Tensor, *, glm53_nope: bool = False
+    kv_cache: torch.Tensor,
+    *,
+    glm53_nope: bool = False,
+    nvfp4_ds_mla: bool = False,
 ) -> torch.Tensor:
     if kv_cache.dtype != torch.uint8:
         raise ValueError(
             "SM120 sparse MLA v32/GLM backend expects packed uint8 kv_cache, "
             f"got {kv_cache.dtype}"
         )
-    # v32/GLM_NSA rows are exactly 656B. GLM-5.3 NoPE has a 528B payload and
-    # the kernels take the row advance as a runtime stride, so padded rows
-    # (e.g. a legacy 656B vLLM pool) are accepted as long as the row starts
-    # with the 528B payload.
-    min_row_bytes = 528 if glm53_nope else 656
-    layout_desc = ">=528 (528B payload, padded rows allowed)" if glm53_nope else "656"
+    # v32/GLM_NSA rows are exactly 656B; vLLM nvfp4_ds_mla rows are 352B.
+    # GLM-5.3 NoPE has a 528B payload and the kernels take the row advance as a
+    # runtime stride, so padded rows (e.g. a legacy 656B vLLM pool) are accepted
+    # as long as the row starts with the 528B payload.
+    min_row_bytes = 352 if nvfp4_ds_mla else (528 if glm53_nope else 656)
+    layout_desc = (
+        "352 (vLLM nvfp4_ds_mla)"
+        if nvfp4_ds_mla
+        else (">=528 (528B payload, padded rows allowed)" if glm53_nope else "656")
+    )
     if kv_cache.ndim == 3:
         if kv_cache.size(-1) < min_row_bytes:
             raise ValueError(
@@ -680,7 +687,17 @@ def _trtllm_batch_decode_sparse_mla_v32_sm120(
             f"{expected_block_tables_shape}, got {tuple(block_tables.shape)}"
         )
 
-    kv_cache = _check_sm120_sparse_v32_kv_cache(kv_cache, glm53_nope=glm53_nope)
+    fmt_norm = str(kv_scale_format).lower().replace("-", "_")
+    nvfp4_ds_mla = rope_v32 and (
+        fmt_norm == "nvfp4_ds_mla"
+        or (fmt_norm == "auto" and kv_cache.ndim in (3, 4) and kv_cache.size(-1) == 352)
+    )
+    if nvfp4_ds_mla:
+        kv_scale_format = "nvfp4_ds_mla"
+
+    kv_cache = _check_sm120_sparse_v32_kv_cache(
+        kv_cache, glm53_nope=glm53_nope, nvfp4_ds_mla=nvfp4_ds_mla
+    )
     topk_length = _normalize_sm120_sparse_v32_topk_length(
         seq_lens,
         batch_size=batch_size,

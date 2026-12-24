@@ -97,6 +97,11 @@ __device__ __forceinline__ uint8_t KVCacheTraits<ModelType::DSV3_2>::scale_to_ue
 }
 
 __device__ __forceinline__ uint8_t
+KVCacheTraits<ModelType::DSV3_2_NVFP4>::scale_to_ue8m0(float scale) {
+  return ScaleConvert<Scales::FORMAT>::to_ue8m0(scale);
+}
+
+__device__ __forceinline__ uint8_t
 KVCacheTraits<ModelType::GLM53_NOPE>::scale_to_ue8m0(float scale) {
   return ScaleConvert<Scales::FORMAT>::to_ue8m0(scale);
 }

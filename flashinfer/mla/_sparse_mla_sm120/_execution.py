@@ -34,6 +34,7 @@ MODEL_FAMILIES = {
     4: "dots3_swa",
     5: "dsv4_1",
     6: "dsv4_1_inline",
+    7: "dsv3_2_nvfp4",
 }
 
 
@@ -67,7 +68,7 @@ def query(name: str, *args, is_dsv4_nvfp4: bool = False):
 
 
 KV_SCALE_FORMATS = frozenset(
-    {"auto", "pow2_fp32", "arbitrary_fp32", "ue8m0_g32", "ue8m0_g32_inline"}
+    {"auto", "pow2_fp32", "arbitrary_fp32", "ue8m0_g32", "ue8m0_g32_inline", "nvfp4_ds_mla"}
 )
 
 # DeepSeek-V4.1 inline-scale records: each token's data bytes are followed by

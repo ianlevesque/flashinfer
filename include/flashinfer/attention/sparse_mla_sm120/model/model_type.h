@@ -51,12 +51,24 @@
 //            UE8M0 scale bytes follow its 512 data bytes, and the indices
 //            address records as rows of the whole cache. The record is the
 //            smem row, so one 528B bulk copy brings data and scales.
+//   DSV3_2_NVFP4: vLLM nvfp4_ds_mla 352B/token cache (512 E2M1 NoPE + 64 E4M3
+//            unscaled RoPE + 32 permuted E4M3 block-16 NoPE scales), expanded
+//            in-place to 528B E4M3 + 4 pow2 FP32 scales and BF16 RoPE in smem.
 //
 // DOTS3_SWA is the sliding-window family: its candidate list is a 513-token
 // positional window rather than a genuine top-k. It is the first model whose
 // d_v diverges from 512 (it is 1024), so it opts out of the shared D_V assert
 // in kv_cache_traits.cuh.
-enum class ModelType { DSV3_2, DSV4, GLM_NSA, GLM53_NOPE, DOTS3_SWA, DSV4_1, DSV4_1_INLINE };
+enum class ModelType {
+  DSV3_2,
+  DSV4,
+  GLM_NSA,
+  GLM53_NOPE,
+  DOTS3_SWA,
+  DSV4_1,
+  DSV4_1_INLINE,
+  DSV3_2_NVFP4
+};
 
 // DeepSeek-V4.1 in either scale placement. The two share every kernel route;
 // only the cache addressing and the smem scale location differ.

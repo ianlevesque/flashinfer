@@ -32,6 +32,7 @@
 #include "../../arch/mma_sm120.cuh"
 #include "../../common/d2_load_b.cuh"
 #include "../../common/lse.cuh"
+#include "../../common/nvfp4_to_fp8.cuh"
 #include "../../compute/online_softmax.cuh"
 #include "../../compute/q_rope.cuh"
 #include "../../compute/q_stage.cuh"
@@ -733,23 +734,35 @@ __global__ void __launch_bounds__((Fp8PrefillResources<MT, QkMode, GatherSchedul
       for (int i = threadIdx.x; i < CT::N_V_CHUNKS * HPB; i += Cfg::MATH_THREADS)
         sm.w_head_sc_all[i] = 0.f;
 
+      if constexpr (MT == ModelType::DSV3_2_NVFP4) {
+        flashinfer::sparse_mla_sm120::expand_nvfp4_ds_mla_kv_tile<
+            Cfg::MATH_WARPS, Cfg::BI, KV::KV_SMEM_STRIDE, KV::D_ROPE>(
+            kv_smem, sm.kv_rope(ti & 1), mwarp, lane);
+        bar_sync_t<Fp8PrefillSync::MATH, Cfg::MATH_THREADS>();
+      }
+
       float s[4] = {0.f, 0.f, 0.f, 0.f};
       bool valid0 = false, valid1 = false;
       if (qk_warp) {
         uint8_t* kv_warp_base = kv_smem + qk_nb * KV::KV_SMEM_STRIDE;
 
-        const int idx_rope =
-            mask_idx_past_len(ib[qk_nb + gid], ti * Cfg::BI + qk_nb + gid, topk_len);
         const int mask0 = ib[qk_nb + tid * 2];
         const int mask1 = ib[qk_nb + tid * 2 + 1];
 
-        // Only this lane's own entry is needed for the QK rope prefetch — the
-        // XV rope MMA re-derives its addresses from `ib` inside xv_rope_mma.
-        const uint8_t* entry_base_gid =
-            prefill_kv_entry_base<MT, PAGE_BLOCK_SIZE>(KV_cache, idx_rope, kv_stride_bytes, pg);
+        const bf16* rope_src;
+        if constexpr (MT == ModelType::DSV3_2_NVFP4) {
+          rope_src = sm.kv_rope(ti & 1) + (size_t)(qk_nb + gid) * KV::D_ROPE;
+        } else {
+          const int idx_rope =
+              mask_idx_past_len(ib[qk_nb + gid], ti * Cfg::BI + qk_nb + gid, topk_len);
+          // Only this lane's own entry is needed for the QK rope prefetch — the
+          // XV rope MMA re-derives its addresses from `ib` inside xv_rope_mma.
+          const uint8_t* entry_base_gid =
+              prefill_kv_entry_base<MT, PAGE_BLOCK_SIZE>(KV_cache, idx_rope, kv_stride_bytes, pg);
+          rope_src = reinterpret_cast<const bf16*>(entry_base_gid + KV::KV_ROPE_GMEM_OFFSET);
+        }
 
-        KVRopePrefetch<MT> rope_pf = prefetch_kv_rope<MT>(
-            reinterpret_cast<const bf16*>(entry_base_gid + KV::KV_ROPE_GMEM_OFFSET), lane);
+        KVRopePrefetch<MT> rope_pf = prefetch_kv_rope<MT>(rope_src, lane);
 
         // ── QK nope MMA ─────────────────────
         float qk_storage[1][4] = {};

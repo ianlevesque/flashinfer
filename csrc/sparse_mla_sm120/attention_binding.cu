@@ -287,10 +287,11 @@ void SparseMlaSm120DecodeDsv3_2(TensorView q, TensorView kv_cache, TensorView in
   const int topk = static_cast<int>(indices.size(-1));
   const int d_qk = static_cast<int>(q.size(2));
   const auto mt = static_cast<ModelType>(model_type);
-  TVM_FFI_ICHECK((d_qk == 576 && (mt == ModelType::DSV3_2 || mt == ModelType::GLM_NSA)) ||
+  TVM_FFI_ICHECK((d_qk == 576 && (mt == ModelType::DSV3_2 || mt == ModelType::GLM_NSA ||
+                                  mt == ModelType::DSV3_2_NVFP4)) ||
                  (d_qk == 512 && mt == ModelType::GLM53_NOPE))
-      << "decode-v32 expects DSV3_2/GLM_NSA d_qk=576 or GLM53_NOPE d_qk=512; got d_qk=" << d_qk
-      << " model_type=" << model_type;
+      << "decode-v32 expects DSV3_2/GLM_NSA/DSV3_2_NVFP4 d_qk=576 or GLM53_NOPE d_qk=512; got d_qk="
+      << d_qk << " model_type=" << model_type;
 
   const PagedKVLayout kv_layout =
       parse_paged_kv_layout(kv_cache, bytes_per_token(mt), /*inline_scale=*/true, "kv_cache");

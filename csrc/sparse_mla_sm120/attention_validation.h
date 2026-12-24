@@ -157,7 +157,7 @@ ffi::Array<int64_t> inspect_attention_metadata(
     ffi::Optional<TensorView> extra_lengths, ffi::Optional<TensorView> lse,
     ffi::Optional<TensorView> mid, ffi::Optional<TensorView> mlse, int64_t model, bool extra_fp4,
     int64_t value_dim) {
-  TVM_FFI_ICHECK(model >= 0 && model <= int(ModelType::DSV4_1_INLINE)) << "unknown cache format";
+  TVM_FFI_ICHECK(model >= 0 && model <= int(ModelType::DSV3_2_NVFP4)) << "unknown cache format";
   const auto format = cache_format_info(static_cast<ModelType>(model));
   CHECK_INPUT_AND_TYPE(q, dl_bfloat16);
   CHECK_DIM(3, q);

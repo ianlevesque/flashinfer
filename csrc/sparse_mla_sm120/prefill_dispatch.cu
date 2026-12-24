@@ -72,6 +72,7 @@ PrefillLaunchResult dispatch_prefill(const execution::AttentionParams& p,
                                                                                         cold);
       }
       if (mt == ModelType::DOTS3_SWA) return dispatch_dots3_swa_sg(SINGLE_ARGS, cold);
+      if (mt == ModelType::DSV3_2_NVFP4) return dispatch_v32_sg<ModelType::DSV3_2_NVFP4>(SINGLE_ARGS, cold);
       V32(dispatch_v32_sg);
     }
     case execution::Implementation::MG:

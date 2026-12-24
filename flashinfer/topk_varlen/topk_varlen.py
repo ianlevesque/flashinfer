@@ -105,6 +105,9 @@ _BLACKWELL_PLUS_CCS = [100, 103, 107, 110, 120, 121]
 # lacks. Rubin keeps both (datacentre cluster shape, same PTX surface). radix
 # serves SM110+.
 _GVR_CCS = [100, 103, 107]
+# GVR V2 uses only family-portable CuTe-DSL ops (no tcgen05), and SM120/SM121
+# opt-in smem is capped via _max_smem_optin() in gvr2_topk_host.py.
+_GVR2_CCS = [100, 103, 107, 120, 121]
 
 # DKG filtered-radix backend (vendored CuTe-DSL kernel, see
 # kernels/filtered_topk_util.py). Upstream's own arch table
@@ -289,7 +292,7 @@ def _gvr_top_k_varlen_check(
     return True
 
 
-@supported_compute_capability(_GVR_CCS)
+@supported_compute_capability(_GVR2_CCS)
 def _gvr2_top_k_varlen_check(
     logits,
     seq_lens,

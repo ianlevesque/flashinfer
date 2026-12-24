@@ -69,6 +69,8 @@ struct SmemLayout {
   static constexpr bool NEED_SCALE_BUF = !KV::SCALE_IN_KV_SMEM;
   static constexpr size_t SMEM_KV_SCALE_BUF =
       NEED_SCALE_BUF ? TILE_BI * KV::SCALE_BYTES_PER_TOKEN : 0;
+  static constexpr size_t SMEM_KV_ROPE_BUF =
+      (MT == ModelType::DSV3_2_NVFP4) ? TILE_BI * KV::D_ROPE * sizeof(bf16) : 0;
 
   // Cross-warp reduction; reduce_buf and sum_reduce_buf share memory.
   static constexpr size_t SMEM_REDUCE = TILE_MATH_WARPS * HPB * sizeof(float);
@@ -102,7 +104,9 @@ struct SmemLayout {
   static constexpr size_t OFF_KV1 = OFF_KV0 + SMEM_KV_BUF;
   static constexpr size_t OFF_KV_SC0 = OFF_KV1 + SMEM_KV_BUF;
   static constexpr size_t OFF_KV_SC1 = OFF_KV_SC0 + SMEM_KV_SCALE_BUF;
-  static constexpr size_t OFF_REDUCE = OFF_KV_SC1 + SMEM_KV_SCALE_BUF;
+  static constexpr size_t OFF_KV_ROPE0 = OFF_KV_SC1 + SMEM_KV_SCALE_BUF;
+  static constexpr size_t OFF_KV_ROPE1 = OFF_KV_ROPE0 + SMEM_KV_ROPE_BUF;
+  static constexpr size_t OFF_REDUCE = OFF_KV_ROPE1 + SMEM_KV_ROPE_BUF;
   static constexpr size_t OFF_SUM_RED = OFF_REDUCE;  // shares memory with reduce_buf
   static constexpr size_t OFF_M = OFF_REDUCE + SMEM_REDUCE;
   static constexpr size_t OFF_L = OFF_M + SMEM_M;
@@ -337,6 +341,12 @@ struct SmemPtrs {
   __device__ __forceinline__ uint8_t* kv_scale_buf(int slot) const {
     if constexpr (L::NEED_SCALE_BUF)
       return reinterpret_cast<uint8_t*>(base + L::OFF_KV_SC0 + slot * L::SMEM_KV_SCALE_BUF);
+    else
+      return nullptr;
+  }
+  __device__ __forceinline__ bf16* kv_rope(int slot) const {
+    if constexpr (L::SMEM_KV_ROPE_BUF > 0)
+      return reinterpret_cast<bf16*>(base + L::OFF_KV_ROPE0 + slot * L::SMEM_KV_ROPE_BUF);
     else
       return nullptr;
   }

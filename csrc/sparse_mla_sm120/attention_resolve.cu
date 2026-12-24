@@ -44,7 +44,7 @@ void decode_resources(ExecutionPlan& p) {
       visit_decode_heads<MT>(p.metadata.heads, [](auto head) { return int(head); });
   using KV = KVCacheTraits<MT>;
   if constexpr (MT == ModelType::DSV3_2 || MT == ModelType::GLM_NSA ||
-                MT == ModelType::GLM53_NOPE) {
+                MT == ModelType::GLM53_NOPE || MT == ModelType::DSV3_2_NVFP4) {
     p.block_threads = DSV32_BLOCK_THREADS;
     p.shared_bytes = Dsv32DecodeSmem<MT>::LAUNCH_BYTES;
   } else {
@@ -81,7 +81,7 @@ void prefill_resources(ExecutionPlan& p) {
         p.block_threads = MixedResources::BLOCK_THREADS;
         p.shared_bytes = MixedResources::SHARED_BYTES;
       }
-    } else if constexpr (MT != ModelType::DOTS3_SWA) {
+    } else if constexpr (MT != ModelType::DOTS3_SWA && MT != ModelType::DSV3_2_NVFP4) {
       if (p.implementation == Implementation::SwapAB) {
         p.shared_bytes = SmemLayoutSwapAB<MT>::TOTAL;
         p.block_threads = BLOCK_THREADS;
@@ -95,7 +95,7 @@ void prefill_resources(ExecutionPlan& p) {
 
 ExecutionPlan resolve_attention(const AttentionMetadata& m, NumericRoute requested,
                                 int requested_cpb, DeviceCaps caps) {
-  TVM_FFI_ICHECK(m.model >= 0 && m.model <= int(ModelType::DSV4_1_INLINE) && m.tokens > 0 &&
+  TVM_FFI_ICHECK(m.model >= 0 && m.model <= int(ModelType::DSV3_2_NVFP4) && m.tokens > 0 &&
                  m.heads > 0 && m.heads <= DecodeMaxHeads && m.topk > 0)
       << "unsupported sparse-MLA attention metadata";
   TVM_FFI_ICHECK(m.extra_topk >= 0 && m.topk <= INT_MAX - 64 - m.extra_topk &&
@@ -170,6 +170,7 @@ ExecutionPlan resolve_attention(const AttentionMetadata& m, NumericRoute request
       RES(DOTS3_SWA);
       RES(DSV4_1);
       RES(DSV4_1_INLINE);
+      RES(DSV3_2_NVFP4);
     }
 #undef RES
   } else if (requested == NumericRoute::FullBF16) {
@@ -232,6 +233,7 @@ ExecutionPlan resolve_attention(const AttentionMetadata& m, NumericRoute request
       RES(DOTS3_SWA);
       RES(DSV4_1);
       RES(DSV4_1_INLINE);
+      RES(DSV3_2_NVFP4);
     }
 #undef RES
   }
@@ -252,7 +254,7 @@ ffi::Module resolve_descriptor(ffi::Array<int64_t> values, int64_t numeric, int6
 ffi::Array<int64_t> candidates(int64_t model, int64_t heads, int64_t topk, int64_t page, bool dual,
                                int64_t extra_page, ffi::String precision) {
   ffi::Array<int64_t> result;
-  if (model < 0 || model > int(ModelType::DSV4_1_INLINE) || heads < 1 || heads > DecodeMaxHeads ||
+  if (model < 0 || model > int(ModelType::DSV3_2_NVFP4) || heads < 1 || heads > DecodeMaxHeads ||
       topk < 1 || topk > INT_MAX - 128 || page < 1 || page > INT_MAX || extra_page < 0 ||
       extra_page > INT_MAX)
     return result;
@@ -314,7 +316,7 @@ ffi::Map<int64_t, int64_t> metadata_candidates(ffi::Array<int64_t> values, int64
 }
 
 ffi::Map<ffi::String, int64_t> format_info(int64_t model) {
-  TVM_FFI_ICHECK(model >= 0 && model <= int(ModelType::DSV4_1_INLINE));
+  TVM_FFI_ICHECK(model >= 0 && model <= int(ModelType::DSV3_2_NVFP4));
   const auto f = cache_format_info(static_cast<ModelType>(model));
   return {
       {"query_dim", f.query_dim},
@@ -338,7 +340,7 @@ ffi::Map<ffi::String, int64_t> format_info(int64_t model) {
 }
 
 ffi::Array<int64_t> decode_head_counts(int64_t model) {
-  TVM_FFI_ICHECK(model >= 0 && model <= int(ModelType::DSV4_1_INLINE));
+  TVM_FFI_ICHECK(model >= 0 && model <= int(ModelType::DSV3_2_NVFP4));
   ffi::Array<int64_t> result;
   for (int heads = 1; heads <= DecodeMaxHeads; ++heads) {
     int specialized = 0;
@@ -354,6 +356,7 @@ ffi::Array<int64_t> decode_head_counts(int64_t model) {
       MODEL(DOTS3_SWA);
       MODEL(DSV4_1);
       MODEL(DSV4_1_INLINE);
+      MODEL(DSV3_2_NVFP4);
     }
 #undef MODEL
     if (specialized != 0) result.push_back(specialized);
@@ -362,7 +365,7 @@ ffi::Array<int64_t> decode_head_counts(int64_t model) {
 }
 
 ffi::Array<int64_t> main_page_sizes(int64_t model) {
-  TVM_FFI_ICHECK(model >= 0 && model <= int(ModelType::DSV4_1_INLINE));
+  TVM_FFI_ICHECK(model >= 0 && model <= int(ModelType::DSV3_2_NVFP4));
   ffi::Array<int64_t> result;
   const auto mt = static_cast<ModelType>(model);
   if (runtime_page(mt)) return result;  // any positive page size
@@ -371,7 +374,7 @@ ffi::Array<int64_t> main_page_sizes(int64_t model) {
 }
 
 int64_t resolve_format(int64_t query_dim, ffi::String scale) {
-  for (int model = 0; model <= int(ModelType::DSV4_1_INLINE); ++model) {
+  for (int model = 0; model <= int(ModelType::DSV3_2_NVFP4); ++model) {
     const auto mt = static_cast<ModelType>(model);
     const auto f = cache_format_info(mt);
     const bool selected = mt == ModelType::DSV3_2 ? (scale == "auto" || scale == "pow2_fp32")
@@ -379,6 +382,7 @@ int64_t resolve_format(int64_t query_dim, ffi::String scale) {
                               ? scale == "arbitrary_fp32"
                           : mt == ModelType::DSV4_1        ? scale == "ue8m0_g32"
                           : mt == ModelType::DSV4_1_INLINE ? scale == "ue8m0_g32_inline"
+                          : mt == ModelType::DSV3_2_NVFP4  ? scale == "nvfp4_ds_mla"
                                                            : scale == "auto";
     if (f.query_dim == query_dim && selected) return model;
   }

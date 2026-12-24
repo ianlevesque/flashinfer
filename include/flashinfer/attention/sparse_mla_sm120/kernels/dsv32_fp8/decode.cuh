@@ -11,6 +11,7 @@
 #include "../../arch/matrix_memory.cuh"
 #include "../../arch/mma_sm120.cuh"
 #include "../../common/d2_load_b.cuh"
+#include "../../common/nvfp4_to_fp8.cuh"
 #include "../../common/zero_row.cuh"
 #include "../../compute/online_softmax.cuh"
 #include "../../compute/q_stage.cuh"
@@ -165,8 +166,11 @@ __global__ void __launch_bounds__(DSV32_BLOCK_THREADS) sparse_mla_decode_dsv3_2_
 
   // ── TMA bulk constants ──
   // Per entry: NoPE+scales together (528 B) → sm_kv_fp8; RoPE (128 B) → sm_kv_rope.
-  constexpr uint32_t V2_BULK_NOPESC_BYTES = (uint32_t)KV_SMEM_STRIDE;         // 528
-  constexpr uint32_t V2_BULK_ROPE_BYTES = (uint32_t)D_ROPE_C * sizeof(bf16);  // 128
+  // DSV3_2_NVFP4 carries NoPE, E4M3 RoPE, and permuted scales in one 352 B bulk.
+  constexpr bool IS_NVFP4_DS_MLA = (MT == ModelType::DSV3_2_NVFP4);
+  constexpr uint32_t V2_BULK_NOPESC_BYTES = (uint32_t)KV::KV_SMEM_COPY_BYTES;
+  constexpr uint32_t V2_BULK_ROPE_BYTES =
+      IS_NVFP4_DS_MLA ? 0u : (uint32_t)D_ROPE_C * sizeof(bf16);
   constexpr uint32_t V2_BULK_TX_BYTES =
       (uint32_t)DSV32_BI * (V2_BULK_NOPESC_BYTES + V2_BULK_ROPE_BYTES);
 
@@ -199,9 +203,10 @@ __global__ void __launch_bounds__(DSV32_BLOCK_THREADS) sparse_mla_decode_dsv3_2_
       // Bulk 1: NoPE + INLINE scales (528 B) → sm_kv_fp8 slot.
       cp_async_bulk_g2s(kv_fp8_dst + (size_t)entry_idx * KV_SMEM_STRIDE, data_base,
                         V2_BULK_NOPESC_BYTES, sm.mbar_full(buf));
-      // Bulk 2: RoPE (128 B) → sm_kv_rope slot. NoPE models issue no rope bulk;
-      // the expect-tx accounting shrinks with V2_BULK_ROPE_BYTES automatically.
-      if constexpr (D_ROPE_C > 0) {
+      // Bulk 2: RoPE (128 B) → sm_kv_rope slot. NoPE models and DSV3_2_NVFP4
+      // (whose E4M3 RoPE rides inside Bulk 1) issue no rope bulk; expect-tx
+      // accounting shrinks with V2_BULK_ROPE_BYTES automatically.
+      if constexpr (D_ROPE_C > 0 && !IS_NVFP4_DS_MLA) {
         cp_async_bulk_g2s(kv_rope_dst + (size_t)entry_idx * D_ROPE_C, data_base + KV_ROPE_OFFSET,
                           V2_BULK_ROPE_BYTES, sm.mbar_full(buf));
       }
@@ -252,6 +257,12 @@ __global__ void __launch_bounds__(DSV32_BLOCK_THREADS) sparse_mla_decode_dsv3_2_
 
     uint8_t* sm_kv_fp8 = sm.kv_fp8(buf);
     bf16* sm_kv_rope = sm.kv_rope(buf);
+
+    if constexpr (MT == ModelType::DSV3_2_NVFP4) {
+      expand_nvfp4_ds_mla_kv_tile<DSV32_N_WARPS, DSV32_BI, KV_SMEM_STRIDE, D_ROPE_C>(
+          sm_kv_fp8, sm_kv_rope, warp_id, lane);
+      bar_sync_t<DSV32_MATH_BARRIER, DSV32_MATH_THREADS>();
+    }
 
     // ── Stage 2 QK ────────────────────────────────────────────
     // K-side scales are inline at byte offset D_NOPE..D_NOPE+SCALE_BYTES_PER_TOKEN

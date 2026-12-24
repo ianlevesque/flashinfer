@@ -80,11 +80,12 @@ _MODEL_TYPE_DSV4_1 = 5
 # 512 data bytes and the indices address rows of the whole cache. Same kernel
 # routes as DSV4_1; only the cache addressing differs.
 _MODEL_TYPE_DSV4_1_INLINE = 6
+_MODEL_TYPE_DSV3_2_NVFP4 = 7
 _DSV4_1_MODEL_TYPES = frozenset({_MODEL_TYPE_DSV4_1, _MODEL_TYPE_DSV4_1_INLINE})
 
 # d_v per model type. Every DeepSeek-family type is 512; DOTS3_SWA is the one
 # divergence (its latent V is the full 1024-wide latent, rope excluded).
-_D_V_BY_MODEL_TYPE = FormatValues({model: model for model in range(7)}, "value_dim")
+_D_V_BY_MODEL_TYPE = FormatValues({model: model for model in range(8)}, "value_dim")
 
 # Kernel-family names used in the public config query and error messages.
 _MODEL_TYPE_TO_FAMILY = _cpb.MODEL_FAMILIES
@@ -145,6 +146,7 @@ _STATIC_DECODE_ENVELOPE = {
     ),
     _MODEL_TYPE_DSV4_1: _StaticFamilyEnvelope(d_qk=512, bytes_per_token=528),
     _MODEL_TYPE_DSV4_1_INLINE: _StaticFamilyEnvelope(d_qk=512, bytes_per_token=528),
+    _MODEL_TYPE_DSV3_2_NVFP4: _StaticFamilyEnvelope(d_qk=576, bytes_per_token=352),
 }
 
 
@@ -547,7 +549,7 @@ _cpb_hot_epoch = -1
 
 # GLM_NSA shares the dsv3_2 kernel, ABI, and calibrated cpb constants; its
 # crossover entries stay keyed "glm_nsa" (scale format moves prefill time).
-_CPB_FAMILY_ALIAS = {"glm_nsa": "dsv3_2"}
+_CPB_FAMILY_ALIAS = {"glm_nsa": "dsv3_2", "dsv3_2_nvfp4": "dsv3_2"}
 
 
 def _resolve_cpb(

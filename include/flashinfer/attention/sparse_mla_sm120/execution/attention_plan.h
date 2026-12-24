@@ -16,7 +16,7 @@ constexpr int FixedPageSize = 64;
 constexpr bool runtime_page(ModelType model) {
   return model == ModelType::DSV4 || is_dsv41(model) || model == ModelType::DSV3_2 ||
          model == ModelType::GLM_NSA || model == ModelType::GLM53_NOPE ||
-         model == ModelType::DOTS3_SWA;
+         model == ModelType::DOTS3_SWA || model == ModelType::DSV3_2_NVFP4;
 }
 
 constexpr bool main_page_supported(ModelType model, int page) {
@@ -32,11 +32,13 @@ PrefillLaunchResult visit_prefill_heads(int heads, F&& call) {
   constexpr bool swap = Variant == 4;
 #define HEAD(H) \
   if (heads == H) return call(std::integral_constant<int, H>{});
-  if constexpr ((sg && (inline_scale || is_dsv41(MT) || MT == ModelType::DOTS3_SWA)) ||
+  if constexpr ((sg && (inline_scale || is_dsv41(MT) || MT == ModelType::DOTS3_SWA ||
+                        MT == ModelType::DSV3_2_NVFP4)) ||
                 (mg && MT == ModelType::DSV4)) {
     HEAD(8) HEAD(16)
   }
-  if constexpr ((sg && (is_dsv41(MT) || MT == ModelType::DOTS3_SWA)) ||
+  if constexpr ((sg && (is_dsv41(MT) || MT == ModelType::DOTS3_SWA ||
+                        MT == ModelType::DSV3_2_NVFP4)) ||
                 (mg && (inline_scale || MT == ModelType::DSV4))) {
     HEAD(32) HEAD(64)
   }
@@ -65,6 +67,7 @@ inline bool has_prefill_heads(ModelType model, int variant, int heads) {
     MODEL(DOTS3_SWA);
     MODEL(DSV4_1);
     MODEL(DSV4_1_INLINE);
+    MODEL(DSV3_2_NVFP4);
   }
 #undef MODEL
   return false;
